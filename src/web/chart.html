@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cheap-im chart</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0e0e10; color: #ddd;
+               font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  #wrap { display: flex; flex-direction: column; height: 100%; padding: 24px; box-sizing: border-box; }
+  #status { font-size: 13px; color: #888; margin-bottom: 12px; }
+  #status.ok { color: #6fbf73; }
+  #status.err { color: #c47b7b; }
+  #chartHolder { flex: 1; background: #1a1a1d; border-radius: 12px; padding: 16px; }
+</style>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7"></script>
+</head>
+<body>
+<div id="wrap">
+  <div id="status">connecting…</div>
+  <div id="chartHolder"><canvas id="c"></canvas></div>
+</div>
+<script>
+  const statusEl = document.getElementById("status");
+  const canvas = document.getElementById("c");
+  let chart = null;
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = cls || "";
+  }
+
+  function applyDarkDefaults(spec) {
+    spec.options = spec.options || {};
+    spec.options.responsive = true;
+    spec.options.maintainAspectRatio = false;
+    spec.options.plugins = spec.options.plugins || {};
+    spec.options.plugins.legend = spec.options.plugins.legend || {};
+    spec.options.plugins.legend.labels = Object.assign(
+      { color: "#ddd" }, spec.options.plugins.legend.labels || {});
+    if (spec.options.plugins.title) {
+      spec.options.plugins.title.color = "#eee";
+    }
+    spec.options.scales = spec.options.scales || {};
+    for (const k of ["x", "y"]) {
+      if (spec.options.scales[k]) {
+        spec.options.scales[k].ticks = Object.assign({ color: "#bbb" }, spec.options.scales[k].ticks || {});
+        spec.options.scales[k].grid = Object.assign({ color: "#2a2a2e" }, spec.options.scales[k].grid || {});
+        if (spec.options.scales[k].title) spec.options.scales[k].title.color = "#ddd";
+      }
+    }
+    return spec;
+  }
+
+  function renderChart(spec) {
+    if (chart) { chart.destroy(); chart = null; }
+    try {
+      chart = new Chart(canvas, applyDarkDefaults(spec));
+      setStatus("rendered " + (spec.type || "?") + " chart", "ok");
+    } catch (err) {
+      setStatus("render error: " + err.message, "err");
+      console.error(err, spec);
+    }
+  }
+
+  function connect() {
+    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws";
+    const ws = new WebSocket(url);
+    ws.onopen = () => setStatus("connected (waiting for chart)", "ok");
+    ws.onclose = () => { setStatus("disconnected — retrying in 1s", "err"); setTimeout(connect, 1000); };
+    ws.onerror = () => setStatus("ws error", "err");
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "chart" && msg.spec) renderChart(msg.spec);
+      } catch (err) {
+        setStatus("bad ws message: " + err.message, "err");
+      }
+    };
+  }
+  connect();
+</script>
+</body>
+</html>
