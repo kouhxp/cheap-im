@@ -1,5 +1,9 @@
 # cheap-im
 
+[![cheap-im demo](https://img.youtube.com/vi/NzKJ-xO-VhE/maxresdefault.jpg)](https://www.youtube.com/watch?v=NzKJ-xO-VhE)
+
+📺 **[Watch the demo on YouTube](https://www.youtube.com/watch?v=NzKJ-xO-VhE)**
+
 A CPU-only voice agent that replicates the surface behaviors of
 Thinking Machines' Interaction Models demo (May 2026) — real-time
 speech, vision-keyed proactivity, live translation, mid-conversation
@@ -46,26 +50,20 @@ which is what the integration tests use.
 
 ## Architecture
 
-```
-                  ┌─────────────────────────────┐
-                  │       Orchestrator          │
-                  │   (Python, single process)  │
-                  │                             │
-                  │   - event loop              │
-                  │   - triggers table          │
-                  │   - foreground queue        │
-                  │   - background queue        │
-                  │   - completed-tasks queue   │
-                  └──────────────┬──────────────┘
-                                 │
-      ┌──────────────┬───────────┼───────────┬──────────────┐
-      │              │           │           │              │
- ┌─────────┐   ┌─────────┐  ┌─────────┐ ┌─────────┐  ┌─────────────┐
- │ Webcam  │   │  Mic    │  │ Speaker │ │ Network │  │  WebSocket  │
- │ YOLO11  │   │ Silero  │  │  Piper  │ │  Llama  │  │   Browser   │
- │ pose    │   │ + Kroko │  │ (VITS / │ │+DeepSeek│  │  (Chart.js) │
- │ @ 4 fps │   │ +Whisper│  │ onnx)   │ │ +Serper │  │             │
- └─────────┘   └─────────┘  └─────────┘ └─────────┘  └─────────────┘
+```mermaid
+flowchart TB
+    O["<b>Orchestrator</b><br/>(Python, single process)<br/><br/>• event loop<br/>• triggers table<br/>• foreground queue<br/>• background queue<br/>• completed-tasks queue"]
+    W["<b>Webcam</b><br/>YOLO11 pose<br/>@ 4 fps"]
+    M["<b>Mic</b><br/>Silero + Kroko<br/>+ Whisper"]
+    S["<b>Speaker</b><br/>Piper<br/>(VITS / onnx)"]
+    N["<b>Network</b><br/>Llama + DeepSeek<br/>+ Serper"]
+    B["<b>WebSocket</b><br/>Browser<br/>(Chart.js)"]
+
+    O <--> W
+    O <--> M
+    O <--> S
+    O <--> N
+    O <--> B
 ```
 
 The orchestrator runs a single asyncio loop. Three event sources feed
@@ -469,10 +467,6 @@ natively:
   approximates this by truncating the assistant turn in history to
   match what was actually played through TTS, but it isn't learned —
   the model isn't trained on cut-off transcripts.
-- Person re-identification across frames. The "primary user" is just
-  "biggest bounding box this frame", which means if you and your
-  friend swap positions such that your friend is closer to the
-  camera, the slouch watcher silently switches to monitoring them.
 
 ## Cost guard
 
