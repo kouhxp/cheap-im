@@ -295,6 +295,31 @@ class Orchestrator:
             # leave inert during translate).
             if self.mode.name == "translate":
                 return
+            # AEC convergence gate. WebRTC AEC3's adaptive filter needs
+            # ~0.5-2s of reference audio before it can cancel echo
+            # accurately; during that window speaker bleed reliably
+            # trips VAD. If TTS is currently playing AND we're inside
+            # the convergence window, assume this is self-echo rather
+            # than a real barge-in and silently drop the event. The
+            # user can't realistically interrupt the first second of
+            # a reply anyway (the reply just started), so the UX cost
+            # is zero. After the window elapses, AEC has converged
+            # and barge-in works normally.
+            if self.audio is not None and self.audio.is_speaking:
+                elapsed_ms = self.audio.tts_elapsed_seconds() * 1000.0
+                conv_ms = getattr(
+                    self.audio.cfg, "aec_convergence_ms", 0
+                )
+                if 0 < elapsed_ms < conv_ms:
+                    log.info(
+                        "barge-in suppressed: TTS only %.0fms in, "
+                        "AEC still converging (threshold %dms)",
+                        elapsed_ms, conv_ms,
+                    )
+                    # Don't flag bargein, don't cancel TTS, don't
+                    # mark history truncated. As far as the
+                    # foreground turn is concerned, nothing happened.
+                    return
             # Signal the in-flight foreground turn (if any) to stop
             # streaming and skip side effects. We do this whether or
             # not TTS is currently playing -- the user may be barging in

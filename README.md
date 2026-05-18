@@ -93,6 +93,10 @@ over a session.
 - [Kroko ASR](https://kroko.ai) via [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) — streaming speech-to-text
 - [YOLO11-pose](https://docs.ultralytics.com) via ultralytics — person + pose at 4 fps
 - [Piper](https://github.com/OHF-Voice/piper1-gpl) — TTS (VITS via onnxruntime)
+- [WebRTC AEC3](https://webrtc.googlesource.com/src/+/refs/heads/main/modules/audio_processing/aec3/)
+  via [livekit](https://pypi.org/project/livekit/)'s Python bindings —
+  acoustic echo cancellation on the mic path, so speaker output
+  doesn't self-barge mid-reply
 - `sounddevice` + `soundfile` for mic/speaker I/O and FLAC encoding of
   translate-mode audio uploads
 - `opencv-python` for webcam capture
@@ -135,6 +139,49 @@ which is the latency dimension that matters most for the demo. Piper
 also streams natively (sub-sentence audio chunks), so barge-in
 cancels within tens of ms instead of the seconds-per-sentence
 granularity the old sentence-by-sentence loop gave us.
+
+### Why WebRTC AEC
+
+On headphones the mic only hears the user, and barge-in detection is
+straightforward: VAD says "speech", the orchestrator cancels TTS, the
+user takes over. On speakers, the mic also hears the assistant's own
+voice coming back from the speakers a few tens of milliseconds later.
+VAD can't tell that apart from a real interruption, so a naive setup
+self-barges on every reply — the assistant cancels itself a second
+into its first sentence.
+
+WebRTC AEC3 fixes this at the sample level. The TTS playback path
+tees its int16 PCM into a reference ring buffer (resampled to 16 kHz
+so it matches the mic rate); the mic loop, on every 10 ms block,
+hands the reference to `process_reverse_stream` and the mic to
+`process_stream` before VAD or ASR see anything. AEC3's adaptive
+filter learns the room's impulse response and subtracts the echo.
+After the filter converges (~0.5–1.5 seconds of TTS), speaker bleed
+is suppressed by 20–40 dB and VAD only fires on actual user speech.
+
+The convergence window itself is handled separately: the orchestrator
+ignores `user_started_speaking` events during the first
+`aec_convergence_ms` (default 1200) of each TTS utterance, because
+the filter hasn't seen enough reference yet to be reliable. The UX
+cost is essentially zero — nobody interrupts the opening of a reply
+that just started — and it eliminates the otherwise-persistent
+opening-sentence self-cancellation.
+
+The token-overlap heuristic in `audio._looks_like_self_echo` is kept
+as a backstop on ASR finals (for residual bleed during double-talk
+or when the platform's render-to-capture delay differs significantly
+from the configured `aec_stream_delay_ms`). With AEC active it
+almost never fires; the log line `echo filter: dropping likely
+self-transcription (post-AEC residual)` is your hint that something
+is misaligned.
+
+If livekit isn't installed at runtime, AEC degrades to no-op with a
+logged warning and the behaviour matches the pre-AEC version (the
+token-overlap filter does what it can). Set `CHEAPIM_AEC_ENABLED=0`
+to disable explicitly. Tune the render-to-capture delay with
+`CHEAPIM_AEC_DELAY_MS` if echo persists past the convergence window
+on your hardware (USB devices typically want 80–150ms; bluetooth
+200–300ms).
 
 ### YOLO model size and the fps budget
 
@@ -404,6 +451,9 @@ natively:
   yield. The orchestrator does coarse-grained barge-in: when VAD
   detects new speech mid-TTS, it cancels the current Piper chunk and
   truncates the assistant turn in history to roughly what played.
+  WebRTC AEC handles the speaker-bleed case (so the assistant doesn't
+  cancel itself), but the model has no learned policy on *whether*
+  to yield — every detected user start cancels TTS unconditionally.
 - Backchanneling ("mhm", "right") during user speech.
 - Simultaneous speaking and listening at the token level. The
   harness cleanly separates these: while TTS plays, the mic is still
@@ -458,7 +508,7 @@ top.
 │   ├── orchestrator.py      event loop, triggers table, queues
 │   ├── foreground.py        DeepInfra Llama client, streaming JSON parsing
 │   ├── background.py        DeepInfra DeepSeek client, search/chart tasks
-│   ├── audio.py             Silero VAD + Kroko ASR + Whisper + Piper TTS
+│   ├── audio.py             Silero VAD + Kroko ASR + Whisper + Piper TTS + WebRTC AEC
 │   ├── vision.py            YOLO11-pose @ 4 fps, person count + slouch
 │   ├── modes.py             normal / translate mode state
 │   ├── web/

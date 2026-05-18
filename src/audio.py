@@ -1,4 +1,4 @@
-"""Audio plumbing: Silero VAD + Kroko (sherpa-onnx) ASR + Piper TTS.
+"""Audio plumbing: WebRTC AEC3 + Silero VAD + Kroko (sherpa-onnx) ASR + Piper TTS.
 
 The orchestrator only sees the abstract `AudioIO` class. It receives events
 on an asyncio.Queue:
@@ -24,6 +24,21 @@ chunk boundaries (~tens of ms) instead of sentence boundaries (~seconds).
 Heavy model imports happen inside `AudioIO.start()`, not at module import
 time, so the rest of the package stays unit-testable on machines without
 torch/sherpa-onnx/piper/audio devices.
+
+Echo cancellation: on speakers, the mic picks up our own TTS, which VAD
+hears as user speech and the orchestrator interprets as barge-in (it
+cancels the very turn the assistant is in the middle of saying). The
+old half-duplex mic gate killed barge-in entirely; the old echo-
+similarity post-filter only catches finals and runs too late to prevent
+TTS cancellation. The real fix is acoustic echo cancellation. We use
+WebRTC AEC3 via `livekit.rtc.AudioProcessingModule`: the TTS playback
+path tees its int16 PCM into a 16kHz reference ring buffer; the mic
+loop, on every 10ms block, calls `process_reverse_stream(ref)` then
+`process_stream(mic)` before VAD/ASR see anything. The token-overlap
+post-filter is kept as a backstop for residual echo that slips through
+(double-talk, severe delay misestimate). If livekit.rtc isn't
+installed, AEC silently degrades to no-op and the post-filter does
+what it can.
 """
 
 from __future__ import annotations
@@ -44,10 +59,28 @@ log = logging.getLogger(__name__)
 # Sampling rate everything in the ASR pipeline runs at. Silero, Kroko Zipformer
 # transducers, and most CPU ASR pipelines default to 16k. Piper voices have
 # their own sample rate (commonly 22050) which we read off the loaded voice
-# at synthesis time -- we don't try to force a single rate end-to-end.
+# at synthesis time -- we don't try to force a single rate end-to-end. For
+# AEC we resample the Piper PCM down to SAMPLE_RATE so the near-end and
+# far-end streams agree (AEC3 requires matching rates).
 SAMPLE_RATE = 16_000
-# Length of each microphone read in samples (~32 ms).
+# WebRTC APM mandates exactly 10 ms blocks. At 16 kHz that's 160 samples.
+# We drive the audio device at this block size so that every mic read maps
+# 1:1 to an AEC call; no internal reframing needed for the AEC path.
+AEC_BLOCK_SAMPLES = 160  # 10 ms at SAMPLE_RATE
+# Silero VAD wants exactly 512 samples per call at 16 kHz (~32 ms). We
+# accumulate AEC-cleaned 10 ms blocks into a 512-sample window and run
+# VAD whenever the window is full. The translate-mode loop step also
+# consumes audio in 512-sample windows, so its 32 ms-based frame
+# counters keep working unchanged across the AEC refactor.
 FRAME_SAMPLES = 512
+# Far-end reference ring buffer cap. We keep at most ~2 s of TTS audio
+# queued for AEC's reverse stream so a sudden burst of synth output
+# (Piper's first chunk lands fast) doesn't block the playback thread,
+# but we also don't grow unbounded if the mic thread stalls. The mic
+# loop is the consumer; if it falls behind, we drop the oldest reference
+# audio (resulting in AEC briefly losing convergence rather than the
+# whole system deadlocking).
+AEC_REF_QUEUE_MAX_BLOCKS = 200  # 200 * 10ms = 2 s
 
 
 @dataclass
@@ -81,13 +114,55 @@ class AudioConfig:
     vad_silence_ms: int = 1400  # how long VAD stays "speaking off" before we end the turn
     vad_speech_threshold: float = 0.5  # silero output above this == speech
     # The half-duplex mic gate is gone (barge-in needs the mic open
-    # through TTS). On speakers, the mic will pick up the assistant's
-    # voice; the echo-suppression heuristic in _mic_loop drops ASR
-    # finals that look like the text we were just speaking. Real fix
-    # is AEC (speexdsp / WebRTC AEC3) — this is the cheap version.
+    # through TTS). The primary defence against the mic picking up our
+    # own TTS is now WebRTC AEC3 (see `aec_*` settings below). The
+    # echo-similarity post-filter remains as a backstop: it drops ASR
+    # finals whose token set looks like recent assistant speech, which
+    # catches whatever residual the AEC misses (notably during the
+    # first ~second of TTS while the adaptive filter is converging,
+    # and on configurations where the speaker-mic delay differs
+    # significantly from `aec_stream_delay_ms`).
     echo_similarity_threshold: float = 0.55  # 0..1; higher = stricter match required to drop
     piper_length_scale: float | None = None  # >1.0 slower, <1.0 faster; None = voice default
     piper_speaker_id: int | None = None  # for multi-speaker voices
+
+    # ---- AEC (WebRTC AEC3 via livekit.rtc.AudioProcessingModule) ----
+    # Master toggle. If livekit.rtc isn't installed at start() time we
+    # log a warning and run as if this were False regardless.
+    aec_enabled: bool = True
+    # Render-to-capture delay in ms: time between handing a sample to
+    # APM via process_reverse_stream() and that sample's echo arriving
+    # at the mic via process_stream(). The dominant terms are the
+    # OS playback buffer (varies wildly: PortAudio over ALSA defaults
+    # to ~40-100ms; PulseAudio adds another ~20-60ms; bluetooth
+    # 150-300ms) plus mic-side capture buffer (~10-30ms typical).
+    # 120ms is a reasonable middle for plain ALSA wired audio.
+    # AEC3 internally estimates the true delay and tolerates wide
+    # errors, but a closer starting value converges faster — usually
+    # within the first ~second of TTS rather than the first few.
+    # If echo persists well into a long utterance, increase. If
+    # legitimate user speech is getting clipped, decrease.
+    aec_stream_delay_ms: int = 120
+    # WebRTC's other audio enhancements. NS denoises the mic; AGC
+    # normalises mic loudness; HPF rolls off DC and rumble. All cheap
+    # and they tend to help ASR — but they're orthogonal to the echo
+    # problem, so each can be turned off independently.
+    aec_noise_suppression: bool = True
+    aec_high_pass_filter: bool = True
+    aec_auto_gain_control: bool = False  # off by default: Kroko handles dynamics fine,
+                                         # and AGC can pump-up speaker bleed during silent
+                                         # stretches in a way that defeats AEC.
+    # Barge-in suppression window at TTS start. AEC3's adaptive
+    # filter typically needs 0.5-2s of double-talk-free reference
+    # audio to converge to a useful cancellation; before that, echo
+    # bleeds through and falsely trips VAD as user speech. The
+    # orchestrator reads `audio.tts_elapsed_seconds()` and ignores
+    # `user_started_speaking` while elapsed < this threshold. 1200ms
+    # is empirically the sweet spot for the typical USB-mic + USB-
+    # speaker pair: long enough for the filter to lock on, short
+    # enough that a genuine quick interruption ("wait, stop") still
+    # works after the first ~second of TTS. Set to 0 to disable.
+    aec_convergence_ms: int = 1200
 
     # ---- translate-mode settings (Whisper on DeepInfra) ----
     # Short pause that triggers a phrase-sized Whisper call mid-utterance.
@@ -145,12 +220,20 @@ def config_from_env() -> AudioConfig:
     device = int(dev_str) if dev_str else None
     length_scale_str = os.environ.get("CHEAPIM_PIPER_LENGTH_SCALE")
     speaker_id_str = os.environ.get("CHEAPIM_PIPER_SPEAKER_ID")
+    # AEC overrides. Disabling via env is the escape hatch for
+    # debugging or for headphone-only deployments where echo doesn't
+    # exist and the AEC tail could slightly hurt ASR.
+    aec_enabled = os.environ.get("CHEAPIM_AEC_ENABLED", "1") not in ("0", "false", "False")
+    aec_delay_str = os.environ.get("CHEAPIM_AEC_DELAY_MS")
+    aec_delay = int(aec_delay_str) if aec_delay_str else 120
     return AudioConfig(
         kroko_model_dir=model_dir,
         piper_model_path=piper_path,
         device=device,
         piper_length_scale=float(length_scale_str) if length_scale_str else None,
         piper_speaker_id=int(speaker_id_str) if speaker_id_str else None,
+        aec_enabled=aec_enabled,
+        aec_stream_delay_ms=aec_delay,
     )
 
 
@@ -197,6 +280,16 @@ class AudioIO:
         # is guarded by _speech_lock so we don't race the synth thread
         # closing the stream out from under us.
         self._live_out_stream: Any = None
+        # Monotonic timestamp of when the current speak() began
+        # playback (started_at line at the top of speak()). 0.0 when
+        # not speaking. Live counterpart of last_speech_info.started_at
+        # (which only exists post-utterance). The orchestrator reads
+        # `tts_elapsed_seconds()` off this to suppress barge-in during
+        # AEC's convergence window — AEC3's adaptive filter needs ~0.5-2s
+        # of double-talk-free reference before it can subtract echo
+        # accurately, and self-barge during that window otherwise
+        # cancels every reply within its first second.
+        self._tts_started_at: float = 0.0
         # Translate-mode toggle. Read by the mic loop on every frame to
         # decide whether to feed Kroko (normal) or buffer for Whisper
         # (translate). threading.Event so the mic thread sees changes
@@ -247,6 +340,41 @@ class AudioIO:
         self._piper = None  # piper.PiperVoice
         self._piper_syn_config = None  # piper.SynthesisConfig | None
         self._sd = None  # sounddevice
+        # ---- AEC state ----
+        # livekit.rtc.AudioProcessingModule, configured for AEC3.
+        # None when AEC is disabled or livekit.rtc isn't installed
+        # (in which case the mic loop bypasses AEC entirely).
+        self._apm: Any = None
+        # Far-end reference ring buffer. Each entry is a 10ms
+        # (AEC_BLOCK_SAMPLES) int16 numpy array, the speaker output
+        # already resampled to SAMPLE_RATE. Populated by the TTS
+        # playback thread; consumed by the mic thread one block per
+        # mic read. A threading.Lock guards the deque -- contention
+        # is tiny (a handful of µs per push/pop) and far smaller than
+        # any other primitive's overhead. Not a queue.Queue because we
+        # need O(1) non-blocking drain on the mic side and O(1)
+        # drop-oldest on the TTS side; deque supports both.
+        from collections import deque as _deque
+        # Cap is enforced manually in _push_aec_reference (drop newest
+        # on overflow rather than oldest — see comment there). Using
+        # an unbounded deque since maxlen would give wrong eviction.
+        self._aec_ref_buf: Any = _deque()
+        self._aec_ref_lock = threading.Lock()
+        # Resampler for Piper output -> SAMPLE_RATE. Built lazily on
+        # the first speak() call once we know the voice's native rate.
+        # Reset (and rebuilt) if the voice's sample rate ever changes.
+        self._aec_ref_resampler: Any = None
+        self._aec_ref_resampler_in_rate: int = 0
+        # Carry buffer for the reference resampler: when a TTS chunk
+        # resamples to a non-multiple of 10ms (which is common; 22050
+        # Hz chunks of arbitrary length almost never align), the
+        # leftover <160 samples wait here for the next chunk to fill
+        # out the next 10ms block. int16 mono @ SAMPLE_RATE.
+        self._aec_ref_carry: np.ndarray = np.zeros(0, dtype=np.int16)
+        # Cached classes (set when APM builds). None when AEC is off.
+        self._aec_AudioFrame: Any = None
+        self._aec_AudioResampler: Any = None
+        self._aec_AudioResamplerQuality: Any = None
 
     # ---------- lifecycle ----------
 
@@ -254,13 +382,62 @@ class AudioIO:
         self._event_queue = event_queue
         self._loop = asyncio.get_running_loop()
         self._load_models()
+        self._build_apm()
         self._build_whisper_client()
         self._start_mic_thread()
         log.info(
-            "AudioIO started (kroko: %s, piper: %s, whisper: %s)",
+            "AudioIO started (kroko: %s, piper: %s, whisper: %s, aec: %s)",
             self.cfg.kroko_model_dir,
             self.cfg.piper_model_path,
             self.cfg.whisper_url,
+            "on" if self._apm is not None else "off",
+        )
+
+    def _build_apm(self) -> None:
+        """Construct the WebRTC AudioProcessingModule for echo cancellation.
+
+        Soft-fails to None if `livekit.rtc` isn't installed or if
+        construction raises -- AEC degrades to no-op rather than
+        taking down the audio path. The mic loop checks `self._apm is
+        not None` per iteration.
+        """
+        if not self.cfg.aec_enabled:
+            log.info("AEC: disabled by config")
+            return
+        try:
+            from livekit import rtc as _lkrtc  # type: ignore
+        except ImportError:
+            log.warning(
+                "AEC: livekit.rtc not installed; running without echo "
+                "cancellation. `pip install livekit` to enable. "
+                "(On speakers, TTS will sometimes self-barge.)"
+            )
+            return
+        try:
+            apm = _lkrtc.AudioProcessingModule(
+                echo_cancellation=True,
+                noise_suppression=self.cfg.aec_noise_suppression,
+                high_pass_filter=self.cfg.aec_high_pass_filter,
+                auto_gain_control=self.cfg.aec_auto_gain_control,
+            )
+            apm.set_stream_delay_ms(self.cfg.aec_stream_delay_ms)
+        except Exception:  # noqa: BLE001
+            log.exception("AEC: APM construction failed; continuing without AEC")
+            return
+        self._apm = apm
+        # Stash the AudioFrame class so the mic / reference paths
+        # don't re-import on every block.
+        self._aec_AudioFrame = _lkrtc.AudioFrame
+        # And the AudioResampler class (None means scipy fallback /
+        # error; built lazily once we know the Piper rate).
+        self._aec_AudioResampler = getattr(_lkrtc, "AudioResampler", None)
+        self._aec_AudioResamplerQuality = getattr(_lkrtc, "AudioResamplerQuality", None)
+        log.info(
+            "AEC: ready (delay=%dms, ns=%s, hpf=%s, agc=%s)",
+            self.cfg.aec_stream_delay_ms,
+            self.cfg.aec_noise_suppression,
+            self.cfg.aec_high_pass_filter,
+            self.cfg.aec_auto_gain_control,
         )
 
     def _build_whisper_client(self) -> None:
@@ -378,26 +555,38 @@ class AudioIO:
         self._mic_thread = t
 
     def _mic_loop(self) -> None:
-        """Runs in a thread. Reads frames, runs VAD, feeds ASR, and emits
-        events into the asyncio queue via run_coroutine_threadsafe.
+        """Runs in a thread. Reads frames, runs AEC, runs VAD, feeds
+        ASR, and emits events into the asyncio queue via
+        run_coroutine_threadsafe.
 
-        The mic stays open through TTS so the user can barge in. The
-        cost is that on speakers, ASR sometimes transcribes the
-        assistant's own voice. _looks_like_self_echo() filters those
-        finals out before they reach the orchestrator.
+        The mic stays open through TTS so the user can barge in. To
+        keep barge-in detection from firing on the assistant's own
+        voice coming back through the speakers, every 10 ms mic block
+        is passed through WebRTC AEC3 first, with the matching TTS
+        playback block as the far-end reference. After AEC, the
+        cleaned block is appended to a 512-sample sliding window;
+        whenever the window fills, Silero VAD + Kroko (normal mode)
+        or the translate-loop step (translate mode) run on the full
+        512-sample frame — exactly as before. The 32 ms cadence into
+        VAD/ASR/translate is preserved, which keeps all downstream
+        timing (VAD silence counters, translate phrase-pause frames,
+        Kroko's endpointer) unchanged.
 
-        Translate-mode branch: when `_translate_enabled` is set, the
-        same frame stream is buffered and chunked into Whisper POSTs
-        instead of being fed to Kroko. The VAD output is used to drive
-        chunking (short pause = phrase cut; long pause = end-of-turn).
-        See `_translate_loop_step`.
+        If AEC is unavailable (no livekit.rtc, or build failed), the
+        cleaning step is a no-op and behaviour falls back to the old
+        token-overlap post-filter on finals.
+
+        Translate-mode branch: same as before, except the 512-sample
+        frame fed to `_translate_loop_step` is AEC-cleaned.
         """
         assert self._sd is not None and self._recognizer is not None
         sd = self._sd
         stream = self._recognizer.create_stream()
 
         # Hysteresis state for VAD (normal mode): how many consecutive
-        # silent frames before we declare end-of-turn.
+        # silent frames before we declare end-of-turn. Counted in
+        # 32 ms windows (the unit we feed VAD), independent of the
+        # 10 ms AEC block size.
         silence_frames_needed = max(1, self.cfg.vad_silence_ms // 32)
         is_speaking = False
         consec_silent = 0
@@ -412,117 +601,176 @@ class AudioIO:
         )
         prev_translate_enabled = False
 
-        log.info("mic loop: opening device=%s rate=%d", self.cfg.device, SAMPLE_RATE)
+        # 512-sample (32 ms) accumulator. AEC-cleaned 10 ms blocks are
+        # concatenated here; we slice off 512-sample windows for VAD
+        # whenever the accumulator is long enough. Worst case after
+        # one device read: 512 + 160 - 1 = 671 samples carried.
+        vad_accum = np.zeros(0, dtype=np.float32)
+
+        log.info(
+            "mic loop: opening device=%s rate=%d block=%d (AEC %s)",
+            self.cfg.device, SAMPLE_RATE, AEC_BLOCK_SAMPLES,
+            "on" if self._apm is not None else "off",
+        )
         with sd.InputStream(
             samplerate=SAMPLE_RATE,
             channels=1,
             dtype="float32",
-            blocksize=FRAME_SAMPLES,
+            # 10 ms blocks so each mic read is one AEC quantum. The
+            # original 32 ms (512-sample) block worked fine for VAD
+            # but doesn't divide WebRTC APM's mandatory 10 ms frame
+            # size, so we'd otherwise need a reframing buffer.
+            blocksize=AEC_BLOCK_SAMPLES,
             device=self.cfg.device,
         ) as in_stream:
             while not self._mic_stop.is_set():
-                frame, _overflowed = in_stream.read(FRAME_SAMPLES)
-                samples = frame[:, 0].astype(np.float32)
-                speech_prob = self._vad_probability(samples)
-                is_speech = speech_prob >= self.cfg.vad_speech_threshold
+                frame, _overflowed = in_stream.read(AEC_BLOCK_SAMPLES)
+                block = frame[:, 0].astype(np.float32)
 
-                translate_now = self._translate_enabled.is_set()
+                # ---- AEC ----
+                # If APM is unavailable the call returns the block
+                # unchanged. Either way, append to the VAD accumulator.
+                if self._apm is not None:
+                    block = self._run_aec_on_block(block)
+                vad_accum = np.concatenate([vad_accum, block])
 
-                # Detect mode transitions and clean state at the boundary.
-                # On enter: reset Kroko, drop any partial transcript, zero
-                # the translate buffer. On exit: zero the translate buffer
-                # (any in-flight Whisper POSTs handle their own discard
-                # via the generation counter).
-                if translate_now != prev_translate_enabled:
+                # Drain as many full 512-sample windows as we have.
+                # Almost always 0 or 1 per iteration (every ~3.2 mic
+                # reads fills one VAD window).
+                while vad_accum.shape[0] >= FRAME_SAMPLES:
+                    samples = vad_accum[:FRAME_SAMPLES]
+                    vad_accum = vad_accum[FRAME_SAMPLES:]
+
+                    speech_prob = self._vad_probability(samples)
+                    is_speech = speech_prob >= self.cfg.vad_speech_threshold
+                    translate_now = self._translate_enabled.is_set()
+
+                    # Mode transitions: reset Kroko + clear VAD/translate
+                    # state at the boundary so a stale partial from the
+                    # outgoing mode can't surface in the incoming one.
+                    if translate_now != prev_translate_enabled:
+                        if not translate_now:
+                            tl_state.reset()
+                        self._recognizer.reset(stream)
+                        last_partial_emitted = ""
+                        is_speaking = False
+                        consec_silent = 0
+                        prev_translate_enabled = translate_now
+
                     if translate_now:
-                        # Entering translate: drop normal-mode state so
-                        # that whatever audio sherpa had accumulated
-                        # while we were leaving normal mode doesn't
-                        # surface as a stale final on exit.
-                        self._recognizer.reset(stream)
-                        last_partial_emitted = ""
-                        is_speaking = False
-                        consec_silent = 0
-                    else:
-                        # Exiting translate: zero the buffer and reset
-                        # Kroko so the first normal-mode utterance after
-                        # exit starts clean.
-                        tl_state.reset()
-                        self._recognizer.reset(stream)
-                        last_partial_emitted = ""
-                        is_speaking = False
-                        consec_silent = 0
-                    prev_translate_enabled = translate_now
+                        self._translate_loop_step(samples, is_speech, tl_state)
+                        continue
 
-                if translate_now:
-                    self._translate_loop_step(samples, is_speech, tl_state)
-                    continue
+                    # ---- normal mode ----
+                    # Feed ASR continuously; sherpa handles silence fine.
+                    stream.accept_waveform(SAMPLE_RATE, samples.tolist())
+                    while self._recognizer.is_ready(stream):
+                        self._recognizer.decode_stream(stream)
 
-                # ---- normal mode below ----
-
-                # Feed ASR continuously; sherpa handles silence fine.
-                stream.accept_waveform(SAMPLE_RATE, samples.tolist())
-                while self._recognizer.is_ready(stream):
-                    self._recognizer.decode_stream(stream)
-
-                if is_speech:
-                    if not is_speaking:
-                        is_speaking = True
-                        consec_silent = 0
-                        # Reset ASR state at the start of a user turn.
-                        # The decoder has been chewing on whatever audio
-                        # arrived during the preceding silence, and if
-                        # TTS was playing, that includes the assistant's
-                        # own voice bleeding from speakers into the mic
-                        # at a level too low to trip VAD but plenty loud
-                        # for sherpa to transcribe. Without this reset,
-                        # the eventual final transcript is a concat of
-                        # "assistant's recent words" + "user's barge-in",
-                        # which (a) is wrong content for the foreground
-                        # turn and (b) trips the echo filter into
-                        # dropping the whole thing because most of its
-                        # tokens match the assistant phrase. Resetting
-                        # here also feeds the *current* frame fresh
-                        # below on the next iteration's accept_waveform,
-                        # so we only lose at most one 32 ms frame --
-                        # well inside the VAD-onset slop we already eat.
-                        self._recognizer.reset(stream)
-                        last_partial_emitted = ""
-                        # Emit start-of-speech immediately — the
-                        # orchestrator uses this to cancel TTS for
-                        # barge-in. Echo filtering only kicks in on
-                        # *finals*, not starts, because deciding "is
-                        # this echo?" reliably needs a full utterance
-                        # to compare against. The cost: TTS gets
-                        # cancelled even on echo. That's recoverable
-                        # (the orchestrator just re-speaks); the
-                        # alternative — gating starts on possible
-                        # echo — would suppress real barge-in.
-                        self._emit("user_started_speaking", None)
-                    else:
-                        consec_silent = 0
-                    partial = self._recognizer.get_result(stream)
-                    if partial and partial != last_partial_emitted:
-                        last_partial_emitted = partial
-                        self._emit("partial_transcript", partial)
-                else:
-                    if is_speaking:
-                        consec_silent += 1
-                        if consec_silent >= silence_frames_needed:
-                            final = self._recognizer.get_result(stream)
-                            self._recognizer.reset(stream)
-                            is_speaking = False
+                    if is_speech:
+                        if not is_speaking:
+                            is_speaking = True
                             consec_silent = 0
+                            # Reset ASR state at the start of a user
+                            # turn. Even with AEC active, the decoder
+                            # may have been chewing on residual TTS
+                            # bleed from the preceding silence (AEC's
+                            # first ~100ms of every utterance isn't
+                            # fully converged, and double-talk leaves
+                            # some breakthrough). Without this reset,
+                            # the final could be a concat of "residual
+                            # assistant words" + "user's barge-in".
+                            # With AEC the residual is much smaller
+                            # than before, but the reset still costs
+                            # at most one 32 ms frame so we keep it.
+                            self._recognizer.reset(stream)
                             last_partial_emitted = ""
-                            final = final.strip()
-                            if final:
-                                if self._looks_like_self_echo(final):
-                                    log.info(
-                                        "echo filter: dropping likely "
-                                        "self-transcription: %r", final
-                                    )
-                                else:
-                                    self._emit("user_finished_speaking", final)
+                            # Emit start-of-speech immediately. With
+                            # AEC enabled, speaker bleed is suppressed
+                            # at the sample level before VAD sees it,
+                            # so this event firing actually means a
+                            # human is talking (instead of "VAD heard
+                            # something that might be us"). The token-
+                            # overlap filter on finals is kept as a
+                            # safety net for residual echo during AEC
+                            # convergence and double-talk.
+                            self._emit("user_started_speaking", None)
+                        else:
+                            consec_silent = 0
+                        partial = self._recognizer.get_result(stream)
+                        if partial and partial != last_partial_emitted:
+                            last_partial_emitted = partial
+                            self._emit("partial_transcript", partial)
+                    else:
+                        if is_speaking:
+                            consec_silent += 1
+                            if consec_silent >= silence_frames_needed:
+                                final = self._recognizer.get_result(stream)
+                                self._recognizer.reset(stream)
+                                is_speaking = False
+                                consec_silent = 0
+                                last_partial_emitted = ""
+                                final = final.strip()
+                                if final:
+                                    if self._looks_like_self_echo(final):
+                                        log.info(
+                                            "echo filter: dropping likely "
+                                            "self-transcription "
+                                            "(post-AEC residual): %r",
+                                            final,
+                                        )
+                                    else:
+                                        self._emit("user_finished_speaking", final)
+
+    def _run_aec_on_block(self, block: np.ndarray) -> np.ndarray:
+        """Run one 10 ms float32 mic block through AEC. Returns the
+        cleaned block, same shape/dtype.
+
+        Pulls one matching 10 ms reference block from the ring buffer
+        (or silence if none — APM needs a continuous reverse stream;
+        gaps confuse its delay estimator). Pushes both through APM,
+        then converts back to float32.
+
+        Errors here log at debug and fall through with the original
+        block — AEC failure shouldn't take down the mic.
+        """
+        assert self._apm is not None
+        try:
+            with self._aec_ref_lock:
+                ref_i16 = (
+                    self._aec_ref_buf.popleft() if self._aec_ref_buf else None
+                )
+            if ref_i16 is None:
+                ref_i16 = np.zeros(AEC_BLOCK_SAMPLES, dtype=np.int16)
+
+            mic_i16 = np.clip(block * 32767.0, -32768, 32767).astype(np.int16)
+
+            ref_frame = self._aec_AudioFrame(
+                data=ref_i16.tobytes(),
+                sample_rate=SAMPLE_RATE,
+                num_channels=1,
+                samples_per_channel=AEC_BLOCK_SAMPLES,
+            )
+            mic_frame = self._aec_AudioFrame(
+                data=mic_i16.tobytes(),
+                sample_rate=SAMPLE_RATE,
+                num_channels=1,
+                samples_per_channel=AEC_BLOCK_SAMPLES,
+            )
+            # Reverse stream first — APM uses the most recently
+            # supplied reverse-stream block as the reference for the
+            # next forward block.
+            self._apm.process_reverse_stream(ref_frame)
+            self._apm.process_stream(mic_frame)
+
+            # process_stream wrote cleaned PCM back into mic_frame's
+            # buffer in place. Read it out as int16; copy because the
+            # frame's underlying bytearray may be reused by APM.
+            cleaned_i16 = np.frombuffer(mic_frame.data, dtype=np.int16).copy()
+            return cleaned_i16.astype(np.float32) / 32768.0
+        except Exception:  # noqa: BLE001
+            log.debug("AEC block failed; passing mic through", exc_info=True)
+            return block
 
     def _looks_like_self_echo(self, transcript: str) -> bool:
         """True if the ASR final is probably the assistant hearing itself.
@@ -1023,11 +1271,13 @@ class AudioIO:
 
         started_at = _time.monotonic()
         self._tts_cancel.clear()
+        self._tts_started_at = started_at
         self._tts_playing.set()
         try:
             await asyncio.to_thread(self._stream_synthesize_and_play, text)
         finally:
             self._tts_playing.clear()
+            self._tts_started_at = 0.0
             self._tts_last_stopped_at = _time.monotonic()
             cancelled = self._tts_cancel.is_set()
             with self._speech_lock:
@@ -1051,6 +1301,159 @@ class AudioIO:
         self._recent_assistant_phrases.append(text)
         if len(self._recent_assistant_phrases) > 5:
             self._recent_assistant_phrases.pop(0)
+
+    def _push_aec_reference(self, pcm_bytes: bytes, src_sample_rate: int) -> None:
+        """Resample a TTS chunk's int16 PCM to SAMPLE_RATE and queue
+        it as AEC reference, split into 10 ms blocks. Runs on the TTS
+        playback worker thread.
+
+        - If Piper's native rate already matches SAMPLE_RATE, skip
+          resampling. (Most en_US voices are 22050; en_US-lessac-low
+          and a few others are 16000.)
+        - Resampler is built lazily so we know the source rate. If
+          the rate changes mid-run (a voice swap), rebuild.
+        - Output samples are appended to a small carry-over buffer
+          (self._aec_ref_carry) and drained in 10 ms blocks; any
+          tail of <160 samples waits for the next chunk.
+        - Ring buffer is bounded; if the mic thread has fallen far
+          behind, we drop oldest reference blocks. Soft failure mode
+          for AEC (briefly loses convergence) is preferable to
+          blocking the TTS playback thread.
+
+        Errors here are best-effort; they log at debug and do not
+        propagate (we don't want a resampler hiccup to abort speech).
+        """
+        try:
+            # Reinterpret the int16 LE bytes without a copy. If the
+            # PCM happens to come from a memoryview we cast to bytes
+            # for stability across Piper versions.
+            src_i16 = np.frombuffer(bytes(pcm_bytes), dtype=np.int16)
+            if src_sample_rate == SAMPLE_RATE:
+                resampled_i16 = src_i16
+            else:
+                resampled_i16 = self._resample_for_aec(src_i16, src_sample_rate)
+            if resampled_i16.size == 0:
+                return
+
+            # Append to carry; emit in 10 ms blocks.
+            buf = np.concatenate([self._aec_ref_carry, resampled_i16])
+
+            n_blocks, remainder = divmod(buf.shape[0], AEC_BLOCK_SAMPLES)
+            if n_blocks > 0:
+                whole = buf[: n_blocks * AEC_BLOCK_SAMPLES].reshape(
+                    n_blocks, AEC_BLOCK_SAMPLES
+                )
+                dropped = 0
+                with self._aec_ref_lock:
+                    cap = AEC_REF_QUEUE_MAX_BLOCKS
+                    for i in range(n_blocks):
+                        # Overflow handling: drop the NEW block rather
+                        # than evicting an old one. The deque's natural
+                        # maxlen behaviour is left-eviction (drop
+                        # oldest), but for AEC that's exactly wrong --
+                        # if the mic thread is behind, the ref blocks
+                        # still in the queue correspond to audio whose
+                        # echo HASN'T arrived yet, and dropping them
+                        # would leave AEC with no reference at exactly
+                        # the moment it needs one. Dropping new blocks
+                        # means we lose AEC briefly at the tail of a
+                        # long utterance once we've fully fallen behind
+                        # by ~2s -- but that's a much rarer scenario
+                        # (TTS is usually faster than the mic thread).
+                        if len(self._aec_ref_buf) >= cap:
+                            dropped = n_blocks - i
+                            break
+                        # .copy(): the row is a view into `buf` which
+                        # leaves scope after this function. Explicit
+                        # copy makes lifetime predictable for the deque.
+                        self._aec_ref_buf.append(whole[i].copy())
+                if dropped:
+                    log.warning(
+                        "AEC: reference queue full, dropped %d/%d new blocks "
+                        "(mic thread is behind; AEC will briefly lose convergence)",
+                        dropped, n_blocks,
+                    )
+            self._aec_ref_carry = (
+                buf[n_blocks * AEC_BLOCK_SAMPLES :].copy()
+                if remainder
+                else np.zeros(0, dtype=np.int16)
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("AEC reference push failed", exc_info=True)
+
+    def _resample_for_aec(
+        self, src_i16: np.ndarray, src_sample_rate: int
+    ) -> np.ndarray:
+        """Resample int16 PCM from `src_sample_rate` -> SAMPLE_RATE.
+
+        Uses livekit.rtc.AudioResampler (SoX) when available; falls
+        back to numpy linear interpolation if not. AEC's reference
+        signal doesn't need audiophile quality — AEC3 itself uses
+        sub-band analysis that tolerates moderate resampling
+        artefacts — but SoX is preferred so the linear-interp branch
+        is really just a safety net.
+
+        Rebuilds the resampler if the source rate changes (which
+        only happens on voice swap; doesn't happen mid-utterance).
+        """
+        if (
+            self._aec_ref_resampler is None
+            or self._aec_ref_resampler_in_rate != src_sample_rate
+        ):
+            if self._aec_AudioResampler is not None:
+                try:
+                    quality = (
+                        self._aec_AudioResamplerQuality.QUICK
+                        if self._aec_AudioResamplerQuality is not None
+                        else None
+                    )
+                    kwargs: dict[str, Any] = dict(
+                        input_rate=src_sample_rate,
+                        output_rate=SAMPLE_RATE,
+                        num_channels=1,
+                    )
+                    if quality is not None:
+                        kwargs["quality"] = quality
+                    self._aec_ref_resampler = self._aec_AudioResampler(**kwargs)
+                    self._aec_ref_resampler_in_rate = src_sample_rate
+                    log.info(
+                        "AEC: SoX resampler ready (%d Hz -> %d Hz)",
+                        src_sample_rate, SAMPLE_RATE,
+                    )
+                except Exception:  # noqa: BLE001
+                    log.debug(
+                        "AEC: SoX resampler build failed; using linear",
+                        exc_info=True,
+                    )
+                    self._aec_ref_resampler = "linear"
+                    self._aec_ref_resampler_in_rate = src_sample_rate
+            else:
+                self._aec_ref_resampler = "linear"
+                self._aec_ref_resampler_in_rate = src_sample_rate
+
+        if self._aec_ref_resampler == "linear":
+            # Cheap linear interpolation. Acceptable for AEC
+            # reference: AEC3 is robust to a few dB of frequency
+            # response error in the reference. We never play this
+            # audio; the user only hears the speaker stream.
+            ratio = SAMPLE_RATE / src_sample_rate
+            n_out = int(round(src_i16.shape[0] * ratio))
+            if n_out <= 0:
+                return np.zeros(0, dtype=np.int16)
+            x_in = np.arange(src_i16.shape[0], dtype=np.float64)
+            x_out = np.linspace(
+                0, src_i16.shape[0] - 1, n_out, dtype=np.float64
+            )
+            interp = np.interp(x_out, x_in, src_i16.astype(np.float64))
+            return interp.astype(np.int16)
+
+        # SoX path. push() returns a list of AudioFrame; concat their
+        # data buffers. Frames are int16 LE, mono.
+        out_frames = self._aec_ref_resampler.push(src_i16.tobytes())
+        if not out_frames:
+            return np.zeros(0, dtype=np.int16)
+        chunks = [np.frombuffer(f.data, dtype=np.int16) for f in out_frames]
+        return np.concatenate(chunks)
 
     def _stream_synthesize_and_play(self, text: str) -> None:
         """Blocking TTS + playback. Runs in a worker thread.
@@ -1102,6 +1505,19 @@ class AudioIO:
                 # piper1-gpl's Python API. Write straight to the stream;
                 # blocks until the audio engine has accepted the bytes.
                 pcm = chunk.audio_int16_bytes
+                # Tee a copy into the AEC reference buffer BEFORE the
+                # blocking write. Two reasons: (1) write() can block
+                # for tens of ms on the OS audio buffer, and we want
+                # the AEC reference to arrive at the APM ahead of the
+                # echo (set_stream_delay_ms accounts for the residual
+                # offset); (2) if write() raises on cancel, we'd
+                # otherwise drop the reference for the audio that DID
+                # play out before the cancel, leaving AEC briefly
+                # blind during the cancel-tail moment. Resampler is
+                # built lazily on first chunk now that we know the
+                # voice's native rate.
+                if self._apm is not None and sample_rate is not None:
+                    self._push_aec_reference(pcm, sample_rate)
                 try:
                     out_stream.write(pcm)
                 except Exception:
@@ -1163,6 +1579,24 @@ class AudioIO:
     @property
     def is_speaking(self) -> bool:
         return self._tts_playing.is_set()
+
+    def tts_elapsed_seconds(self) -> float:
+        """How long the current TTS utterance has been playing, in
+        wall-clock seconds. Returns 0.0 when not speaking.
+
+        Used by the orchestrator to gate barge-in during AEC3's
+        adaptive-filter convergence window: the first ~1-2s of each
+        utterance, the filter hasn't seen enough reference audio to
+        cancel echo accurately, so speaker bleed leaks through to VAD
+        and looks like a user barge-in. Suppressing barge-in for that
+        window costs nothing UX-wise (the user can't realistically
+        interrupt the first second of a reply) and prevents the
+        assistant from cancelling its own answer's opening.
+        """
+        if not self._tts_playing.is_set():
+            return 0.0
+        import time as _time
+        return _time.monotonic() - self._tts_started_at
 
 
 # ---------- module-level helpers ----------

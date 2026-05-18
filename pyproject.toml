@@ -5,14 +5,13 @@ description = "CPU-only voice agent that approximates Thinking Machines' Interac
 readme = "README.md"
 requires-python = "==3.11.*"
 license = { text = "MIT" }
-authors = [{ name = "cheap-im contributors" }]
+authors = [{ name = "kouhxp" }]
 
 dependencies = [
     # Orchestrator core
     "httpx>=0.27",
     "python-dotenv>=1.0",
     "partial-json-parser>=0.2.1",
-
     # Audio: VAD, ASR, TTS
     # silero-vad ships standalone now; falls back to torch.hub if missing.
     "silero-vad>=5.1",
@@ -33,6 +32,19 @@ dependencies = [
     # core, where Chatterbox CPU is comfortably slower than real-time.
     # Voice models are downloaded separately, see README.
     "piper-tts>=1.4",
+    # livekit provides Python bindings to WebRTC's AudioProcessingModule
+    # (AEC3, noise suppression, AGC, high-pass filter). Used exclusively
+    # for acoustic echo cancellation on the mic path -- when the
+    # assistant speaks through speakers, the mic picks up its own voice
+    # and VAD interprets that as the user barging in, cancelling the
+    # reply mid-sentence. AEC3 subtracts the speaker reference from the
+    # mic input before VAD sees it. Headphone users don't strictly need
+    # this (no acoustic loopback) but it costs nothing to leave on; set
+    # CHEAPIM_AEC_ENABLED=0 to disable. The dep is fairly hefty (it
+    # bundles a WebRTC FFI binary, ~30-50MB depending on platform); if
+    # you want a smaller install and don't care about speaker barge-in,
+    # remove this line and the audio path will soft-fail to "no AEC".
+    "livekit>=1.0",
     "setuptools<81",
     # torch is required by silero-vad's torch.hub path and so stays as
     # a direct dep. torchaudio is no longer needed (Chatterbox pulled
